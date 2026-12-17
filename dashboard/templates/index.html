@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Network Monitor — React SOC Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            soc: {
+              bg: '#070b12',
+              panel: '#0f1624',
+              alt: '#161f33',
+              border: '#23314d',
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-soc-bg text-slate-100 min-h-screen antialiased selection:bg-blue-500/30">
+  <div id="root">
+    <div class="flex items-center justify-center min-h-screen text-slate-400 text-sm">
+      Loading React SOC Dashboard...
+    </div>
+  </div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useCallback } = React;
+
+    const SEVERITY_STYLES = {
+      CRITICAL: "bg-red-500/20 text-red-400 border-red-500/30",
+      HIGH: "bg-orange-500/20 text-orange-400 border-orange-500/30",
+      MEDIUM: "bg-yellow-500/20 text-yellow-300 border-yellow-500/30",
+      LOW: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
+    };
+
+    const STATUS_STYLES = {
+      NEW: "bg-blue-500/20 text-blue-400 border-blue-500/30",
+      ACTIVE: "bg-orange-500/20 text-orange-400 border-orange-500/30",
+      INVESTIGATING: "bg-yellow-500/20 text-yellow-300 border-yellow-500/30",
+      RESOLVED: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
+    };
+
+    function Badge({ text, map, fallback = "bg-slate-700/40 text-slate-300 border-slate-600/40" }) {
+      const cls = (map && map[text]) || fallback;
+      return (
+        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${cls}`}>
+          {text}
+        </span>
+      );
+    }
+
+    function KpiCard({ label, value, highlight = false, sub }) {
+      return (
+        <div className={`rounded-xl border p-4 transition hover:-translate-y-0.5 ${
+          highlight
+            ? "border-red-500/60 bg-gradient-to-b from-red-500/15 to-soc-panel"
+            : "border-soc-border bg-soc-panel hover:border-slate-600"
+        }`}>
+          <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">{label}</div>
+          <div className="text-2xl font-bold mt-1 tabular-nums">{(value ?? 0).toLocaleString()}</div>
+          {sub && <div className="text-xs text-slate-400 mt-1">{sub}</div>}
+        </div>
+      );
+    }
+
+    function TimelineChart({ timeline }) {
+      if (!timeline || timeline.length === 0) {
+        return <div className="py-10 text-center text-sm text-slate-500">No timeline data yet.</div>;
+      }
+
+      const w = 480, h = 140, pad = 20;
+      const maxP = Math.max(...timeline.map(t => t.packets), 1);
+      const maxA = Math.max(...timeline.map(t => t.alerts), 1);
+      const stepX = timeline.length > 1 ? (w - pad * 2) / (timeline.length - 1) : 0;
+
+      const points = timeline.map((t, i) => {
+        const x = pad + i * stepX;
+        const y = h - pad - (t.packets / maxP) * (h - pad * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(" ");
+
+      return (
+        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-36 block">
+          <line x1={pad} y1={h - pad} x2={w - pad} y2={h - pad} stroke="#23314d" strokeWidth="1" />
+          {timeline.map((t, i) => {
+            if (!t.alerts) return null;
+            const x = pad + i * stepX - 4;
+            const bh = Math.max(4, (t.alerts / maxA) * (h - pad * 2) * 0.72);
+            const y = h - pad - bh;
+            return (
+              <rect key={`a-${i}`} x={x} y={y} width="8" height={bh} rx="2" fill="rgba(249,115,22,0.75)">
+                <title>{`${t.bucket}: ${t.alerts} alerts`}</title>
+              </rect>
+            );
+          })}
+          <polyline fill="none" stroke="#3b82f6" strokeWidth="2.2" points={points} />
+          {timeline.map((t, i) => {
+            const x = pad + i * stepX;
+            const y = h - pad - (t.packets / maxP) * (h - pad * 2);
+            return (
+              <circle key={`p-${i}`} cx={x} cy={y} r="3" fill="#60a5fa">
+                <title>{`${t.bucket}: ${t.packets} packets, ${t.alerts} alerts`}</title>
+              </circle>
+            );
+          })}
+          <text x={pad} y={h - 4} fill="#8b9bb4" fontSize="10">{timeline[0]?.bucket?.slice(11) || ""}</text>
+          <text x={w - pad} y={h - 4} fill="#8b9bb4" fontSize="10" textAnchor="end">
+            {timeline[timeline.length - 1]?.bucket?.slice(11) || ""}
+          </text>
+        </svg>
+      );
+    }
+
+    function BreakdownCard({ title, items, labelKey, chips, chipPrefix, danger = false, onSelect }) {
+      const max = items && items.length ? Math.max(...items.map(i => i.count), 1) : 1;
+      return (
+        <div className="rounded-xl border border-soc-border bg-soc-panel p-4 flex flex-col justify-between gap-3">
+          <div>
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">{title}</h2>
+            {!items || items.length === 0 ? (
+              <div className="text-xs text-slate-500">No data recorded yet.</div>
+            ) : (
+              <div className="space-y-2">
+                {items.slice(0, 5).map(item => {
+                  const label = item[labelKey];
+                  const pct = Math.round((item.count / max) * 100);
+                  return (
+                    <div
+                      key={label}
+                      onClick={() => onSelect(label)}
+                      title={`Filter by ${label}`}
+                      className="grid grid-cols-[120px_1fr_48px] items-center gap-2 text-xs px-1.5 py-1 rounded hover:bg-soc-alt cursor-pointer transition"
+                    >
+                      <span className="font-mono truncate">{label}</span>
+                      <div className="h-2 bg-soc-alt rounded-full overflow-hidden">
+                        <div className={`h-full rounded-full ${danger ? "bg-orange-500" : "bg-blue-500"}`} style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="font-mono text-right text-slate-300 tabular-nums">{item.count}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          {chips && chips.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-2 border-t border-soc-border/60">
+              {chips.slice(0, 4).map(c => (
+                <button
+                  key={c.ip}
+                  type="button"
+                  onClick={() => onSelect(c.ip)}
+                  className="font-mono text-[11px] px-2 py-1 rounded-md bg-soc-alt border border-soc-border hover:border-blue-500 hover:text-blue-300 transition"
+                >
+                  {c.ip} <span className="text-slate-400">{chipPrefix}{c.count}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function InvestigationDrawer({ drawerState, onClose, onStatusChange, onFilterIp }) {
+      if (!drawerState) return null;
+
+      return (
+        <>
+          <div onClick={onClose} className="fixed inset-0 bg-black/60 backdrop-blur-[1px] z-40" />
+          <aside className="fixed top-0 right-0 h-full w-full max-w-lg bg-soc-panel border-l border-soc-border z-50 flex flex-col shadow-2xl">
+            <div className="px-5 py-4 border-b border-soc-border flex items-center justify-between">
+              <h2 className="font-semibold text-base">{drawerState.title}</h2>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-3 py-1 rounded-lg bg-soc-alt border border-soc-border text-xs hover:border-blue-500"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-5">
+              {drawerState.loading ? (
+                <div className="text-sm text-slate-400">Loading details...</div>
+              ) : drawerState.type === "incident" ? (
+                <>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Badge text={drawerState.incident.severity} map={SEVERITY_STYLES} />
+                    <Badge text={drawerState.incident.status} map={STATUS_STYLES} />
+                    <span className="ml-auto font-mono font-bold text-sm">
+                      Score: {drawerState.incident.incident_score ?? 0}/100
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-[120px_1fr] gap-y-2 gap-x-3 text-xs bg-soc-alt/60 p-3.5 rounded-xl border border-soc-border">
+                    <span className="text-slate-400">Source IP</span>
+                    <span className="font-mono">{drawerState.incident.source_ip || "N/A"}</span>
+                    <span className="text-slate-400">Target IP</span>
+                    <span className="font-mono">{drawerState.incident.destination_ip || "N/A"}</span>
+                    <span className="text-slate-400">Timestamp</span>
+                    <span className="font-mono text-slate-300">{drawerState.incident.timestamp}</span>
+                    <span className="text-slate-400">Alert Count</span>
+                    <span className="font-mono">{drawerState.incident.alert_count ?? 0}</span>
+                    <span className="text-slate-400">Detections</span>
+                    <span>{drawerState.incident.detection_types || ""}</span>
+                    <span className="text-slate-400">Summary</span>
+                    <span className="text-slate-200">{drawerState.incident.description || ""}</span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {drawerState.incident.status !== "INVESTIGATING" && drawerState.incident.status !== "RESOLVED" && (
+                      <button
+                        type="button"
+                        onClick={() => onStatusChange(drawerState.incident.id, "INVESTIGATING")}
+                        className="px-3 py-1.5 rounded-lg bg-yellow-500/20 text-yellow-300 border border-yellow-500/40 text-xs font-semibold hover:bg-yellow-500/30"
+                      >
+                        Mark Investigating
+                      </button>
+                    )}
+                    {drawerState.incident.status !== "RESOLVED" && (
+                      <button
+                        type="button"
+                        onClick={() => onStatusChange(drawerState.incident.id, "RESOLVED")}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-xs font-semibold hover:bg-emerald-500/30"
+                      >
+                        Resolve Incident
+                      </button>
+                    )}
+                    {drawerState.incident.source_ip && (
+                      <button
+                        type="button"
+                        onClick={() => { onFilterIp(drawerState.incident.source_ip); onClose(); }}
+                        className="px-3 py-1.5 rounded-lg bg-soc-alt border border-soc-border text-xs hover:border-blue-500"
+                      >
+                        Filter Tables by IP
+                      </button>
+                    )}
+                  </div>
+
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2.5">
+                      Related Alerts from {drawerState.incident.source_ip || "Source"} ({drawerState.relatedAlerts.length})
+                    </h3>
+                    <div className="space-y-2">
+                      {drawerState.relatedAlerts.length === 0 ? (
+                        <div className="text-xs text-slate-500">No alerts found for this source IP.</div>
+                      ) : drawerState.relatedAlerts.map(a => (
+                        <div key={a.id} className="p-3 rounded-lg bg-soc-alt border border-soc-border text-xs space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-semibold">{a.alert_type}</span>
+                            <Badge text={a.severity} map={SEVERITY_STYLES} />
+                          </div>
+                          <div className="text-slate-400 font-mono text-[11px]">
+                            {a.timestamp}{a.domain ? ` • ${a.domain}` : ""}
+                          </div>
+                          <div className="text-slate-200">{a.description}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="grid grid-cols-[130px_1fr] gap-y-2.5 gap-x-3 text-xs bg-soc-alt/60 p-4 rounded-xl border border-soc-border">
+                  {Object.entries(drawerState.row).map(([k, v]) => (
+                    <React.Fragment key={k}>
+                      <span className="text-slate-400">{k}</span>
+                      <span className="font-mono break-all text-slate-200">{v ?? "N/A"}</span>
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+            </div>
+          </aside>
+        </>
+      );
+    }
+
+    function App() {
+      const [data, setData] = useState(null);
+      const [tab, setTab] = useState("incidents");
+      const [limit, setLimit] = useState(50);
+      const [autoRefresh, setAutoRefresh] = useState(true);
+      const [search, setSearch] = useState("");
+      const [severityFilter, setSeverityFilter] = useState("ALL");
+      const [statusFilter, setStatusFilter] = useState("ALL");
+      const [lastUpdated, setLastUpdated] = useState("Connecting...");
+      const [drawer, setDrawer] = useState(null);
+      const [toast, setToast] = useState("");
+
+      const notify = useCallback((msg) => {
+        setToast(msg);
+        setTimeout(() => setToast(""), 2400);
+      }, []);
+
+      const fetchOverview = useCallback(async () => {
+        try {
+          const res = await fetch(`/api/overview?limit=${limit}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const json = await res.json();
+          setData(json);
+          setLastUpdated(`Last updated: ${new Date().toLocaleTimeString()}`);
+        } catch (err) {
+          setLastUpdated(`Connection error: ${err.message}`);
+        }
+      }, [limit]);
+
+      useEffect(() => {
+        fetchOverview();
+        if (!autoRefresh) return;
+        const id = setInterval(fetchOverview, 2000);
+        return () => clearInterval(id);
+      }, [fetchOverview, autoRefresh]);
+
+      const openIncident = async (id) => {
+        setDrawer({ type: "incident", title: `Incident #${id} Investigation`, loading: true });
+        try {
+          const res = await fetch(`/api/incidents/${id}`);
+          const json = await res.json();
+          setDrawer({
+            type: "incident",
+            title: `Incident #${id} Investigation`,
+            loading: false,
+            incident: json.incident,
+            relatedAlerts: json.related_alerts || [],
+          });
+        } catch {
+          setDrawer(null);
+          notify("Failed to load incident details");
+        }
+      };
+
+      const updateStatus = async (id, status, e) => {
+        if (e) e.stopPropagation();
+        try {
+          const res = await fetch(`/api/incidents/${id}/status`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ status }),
+          });
+          if (res.ok) {
+            notify(`Incident #${id} marked ${status}`);
+            await fetchOverview();
+            if (drawer && drawer.type === "incident" && drawer.incident?.id === id) {
+              openIncident(id);
+            }
+          }
+        } catch {
+          notify("Failed to update incident");
+        }
+      };
+
+      const filteredRows = useMemo(() => {
+        if (!data) return [];
+        const q = search.trim().toLowerCase();
+        return (data[tab] || []).filter(row => {
+          if (severityFilter !== "ALL" && (tab === "incidents" || tab === "alerts")) {
+            if (row.severity !== severityFilter) return false;
+          }
+          if (tab === "incidents" && statusFilter !== "ALL") {
+            if (statusFilter === "ACTIVE_ONLY" && row.status === "RESOLVED") return false;
+            if (statusFilter === "RESOLVED" && row.status !== "RESOLVED") return false;
+          }
+          if (!q) return true;
+          return Object.values(row).some(v => v !== null && v !== undefined && String(v).toLowerCase().includes(q));
+        });
+      }, [data, tab, search, severityFilter, statusFilter]);
+
+      const exportCsv = () => {
+        if (!filteredRows.length) {
+          notify("No rows to export");
+          return;
+        }
+        const headers = Object.keys(filteredRows[0]);
+        const csv = [
+          headers.join(","),
+          ...filteredRows.map(r => headers.map(h => `"${String(r[h] ?? "").replace(/"/g, '""')}"`).join(",")),
+        ].join("\n");
+        const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `network-monitor-${tab}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+        notify(`Exported ${filteredRows.length} ${tab} rows`);
+      };
+
+      const stats = data?.stats || {};
+      const tabs = [
+        { id: "incidents", label: "Incidents", count: (data?.incidents || []).length },
+        { id: "alerts", label: "Alerts", count: (data?.alerts || []).length },
+        { id: "dns_queries", label: "DNS Queries", count: (data?.dns_queries || []).length },
+        { id: "packets", label: "Packets", count: (data?.packets || []).length },
+      ];
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          <header className="sticky top-0 z-20 bg-soc-panel/90 backdrop-blur border-b border-soc-border px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-blue-600 to-cyan-500 grid place-items-center font-extrabold text-sm shadow-lg shadow-blue-600/30">
+                NM
+              </div>
+              <div>
+                <h1 className="text-base font-semibold tracking-tight">Network Monitor — Real-Time SOC Dashboard</h1>
+                <p className="text-xs text-slate-400">{lastUpdated}</p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold border ${
+                autoRefresh
+                  ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+                  : "bg-yellow-500/15 text-yellow-300 border-yellow-500/30"
+              }`}>
+                <span className={`w-2 h-2 rounded-full bg-current ${autoRefresh ? "animate-pulse" : ""}`} />
+                {autoRefresh ? "Live (2s)" : "Paused"}
+              </span>
+
+              <select
+                value={limit}
+                onChange={e => setLimit(Number(e.target.value))}
+                className="bg-soc-alt border border-soc-border rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-blue-500"
+              >
+                <option value={25}>25 rows</option>
+                <option value={50}>50 rows</option>
+                <option value={100}>100 rows</option>
+                <option value={200}>200 rows</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setAutoRefresh(v => !v)}
+                className="bg-soc-alt border border-soc-border rounded-lg px-3 py-1.5 text-xs hover:border-blue-500 transition"
+              >
+                {autoRefresh ? "Pause" : "Resume"}
+              </button>
+              <button
+                type="button"
+                onClick={fetchOverview}
+                className="bg-soc-alt border border-soc-border rounded-lg px-3 py-1.5 text-xs hover:border-blue-500 transition"
+              >
+                Refresh
+              </button>
+              <button
+                type="button"
+                onClick={exportCsv}
+                className="bg-blue-600/20 border border-blue-500/40 text-blue-300 rounded-lg px-3 py-1.5 text-xs font-medium hover:bg-blue-600/30 transition"
+              >
+                Export CSV
+              </button>
+            </div>
+          </header>
+
+          <main className="max-w-[1440px] w-full mx-auto px-6 py-5 space-y-5 flex-1">
+            <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
+              <KpiCard label="Captured Packets" value={stats.total_packets} />
+              <KpiCard label="DNS Queries" value={stats.total_dns_queries} />
+              <KpiCard label="Security Alerts" value={stats.total_alerts} />
+              <KpiCard label="Active Incidents" value={stats.active_incidents} highlight={(stats.active_incidents || 0) > 0} />
+              <KpiCard label="Total Incidents" value={stats.total_incidents} />
+            </section>
+
+            <section className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+              <div className="lg:col-span-5 rounded-xl border border-soc-border bg-soc-panel p-4">
+                <div className="flex items-center justify-between mb-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Activity Timeline</h2>
+                  <div className="flex items-center gap-3 text-[11px] text-slate-400">
+                    <span className="inline-flex items-center gap-1.5"><i className="w-2.5 h-2.5 rounded-sm bg-blue-500 inline-block" />Packets</span>
+                    <span className="inline-flex items-center gap-1.5"><i className="w-2.5 h-2.5 rounded-sm bg-orange-500 inline-block" />Alerts</span>
+                  </div>
+                </div>
+                <TimelineChart timeline={stats.activity_timeline} />
+              </div>
+
+              <div className="lg:col-span-3">
+                <BreakdownCard
+                  title="Protocols & Top Talkers"
+                  items={stats.protocol_breakdown}
+                  labelKey="protocol"
+                  chips={stats.top_talkers}
+                  chipPrefix="pkts "
+                  onSelect={setSearch}
+                />
+              </div>
+
+              <div className="lg:col-span-4">
+                <BreakdownCard
+                  title="Alert Types & Top Sources"
+                  items={stats.alert_breakdown}
+                  labelKey="type"
+                  chips={stats.top_alert_sources}
+                  chipPrefix="alerts "
+                  danger
+                  onSelect={setSearch}
+                />
+              </div>
+            </section>
+
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {tabs.map(t => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setTab(t.id)}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-medium border transition ${
+                        tab === t.id
+                          ? "bg-blue-600 border-blue-500 text-white shadow-sm shadow-blue-600/30"
+                          : "bg-soc-panel border-soc-border text-slate-300 hover:border-slate-500"
+                      }`}
+                    >
+                      {t.label}
+                      <span className="ml-2 px-1.5 py-0.5 rounded-full text-[10px] bg-white/15">{t.count}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="search"
+                    value={search}
+                    onChange={e => setSearch(e.target.value)}
+                    placeholder="Filter by IP, domain, protocol, type..."
+                    className="bg-soc-panel border border-soc-border rounded-lg px-3 py-1.5 text-xs w-64 focus:outline-none focus:border-blue-500"
+                  />
+                  {(search || severityFilter !== "ALL" || statusFilter !== "ALL") && (
+                    <button
+                      type="button"
+                      onClick={() => { setSearch(""); setSeverityFilter("ALL"); setStatusFilter("ALL"); }}
+                      className="bg-soc-alt border border-soc-border rounded-lg px-2.5 py-1.5 text-xs hover:border-blue-500"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(tab === "incidents" || tab === "alerts") && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-slate-400">Severity:</span>
+                  {["ALL", "CRITICAL", "HIGH", "MEDIUM", "LOW"].map(sev => (
+                    <button
+                      key={sev}
+                      type="button"
+                      onClick={() => setSeverityFilter(sev)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
+                        severityFilter === sev
+                          ? "bg-blue-500/20 border-blue-500 text-blue-300"
+                          : "bg-soc-panel border-soc-border text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {sev}
+                    </button>
+                  ))}
+
+                  {tab === "incidents" && (
+                    <>
+                      <span className="text-slate-400 ml-3">Status:</span>
+                      {[
+                        { id: "ALL", label: "All" },
+                        { id: "ACTIVE_ONLY", label: "Active Only" },
+                        { id: "RESOLVED", label: "Resolved" },
+                      ].map(st => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => setStatusFilter(st.id)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
+                            statusFilter === st.id
+                              ? "bg-blue-500/20 border-blue-500 text-blue-300"
+                              : "bg-soc-panel border-soc-border text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+
+              <div className="rounded-xl border border-soc-border bg-soc-panel overflow-x-auto">
+                {filteredRows.length === 0 ? (
+                  <div className="py-12 text-center text-sm text-slate-500">No matching records for the current filter.</div>
+                ) : tab === "incidents" ? (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-soc-alt text-slate-400 uppercase text-[11px] tracking-wider">
+                      <tr>
+                        <th className="px-3.5 py-2.5">ID</th>
+                        <th className="px-3.5 py-2.5">Time</th>
+                        <th className="px-3.5 py-2.5">Severity</th>
+                        <th className="px-3.5 py-2.5">Risk Score</th>
+                        <th className="px-3.5 py-2.5">Source IP</th>
+                        <th className="px-3.5 py-2.5">Target</th>
+                        <th className="px-3.5 py-2.5">Alerts</th>
+                        <th className="px-3.5 py-2.5">Detections</th>
+                        <th className="px-3.5 py-2.5">Status</th>
+                        <th className="px-3.5 py-2.5">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-soc-border/70">
+                      {filteredRows.map(r => {
+                        const sc = r.incident_score ?? 0;
+                        const barColor = sc >= 80 ? "bg-red-500" : sc >= 60 ? "bg-orange-500" : sc >= 30 ? "bg-yellow-500" : "bg-emerald-500";
+                        return (
+                          <tr key={r.id} onClick={() => openIncident(r.id)} className="hover:bg-blue-500/5 cursor-pointer transition">
+                            <td className="px-3.5 py-2.5 font-mono">#{r.id}</td>
+                            <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap">{r.timestamp}</td>
+                            <td className="px-3.5 py-2.5"><Badge text={r.severity} map={SEVERITY_STYLES} /></td>
+                            <td className="px-3.5 py-2.5">
+                              <div className="flex items-center gap-2 min-w-[95px]">
+                                <div className="flex-1 h-1.5 bg-soc-alt rounded-full overflow-hidden">
+                                  <div className={`h-full rounded-full ${barColor}`} style={{ width: `${sc}%` }} />
+                                </div>
+                                <span className="font-mono tabular-nums">{sc}</span>
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono">{r.source_ip || "N/A"}</td>
+                            <td className="px-3.5 py-2.5 font-mono">{r.destination_ip || "N/A"}</td>
+                            <td className="px-3.5 py-2.5 font-mono">{r.alert_count ?? 0}</td>
+                            <td className="px-3.5 py-2.5 text-slate-300">{r.detection_types || ""}</td>
+                            <td className="px-3.5 py-2.5"><Badge text={r.status} map={STATUS_STYLES} /></td>
+                            <td className="px-3.5 py-2.5 whitespace-nowrap space-x-1">
+                              {r.status !== "INVESTIGATING" && r.status !== "RESOLVED" && (
+                                <button
+                                  type="button"
+                                  onClick={e => updateStatus(r.id, "INVESTIGATING", e)}
+                                  className="px-2 py-1 rounded bg-soc-alt border border-soc-border hover:border-yellow-400 text-[11px]"
+                                >
+                                  Investigate
+                                </button>
+                              )}
+                              {r.status !== "RESOLVED" && (
+                                <button
+                                  type="button"
+                                  onClick={e => updateStatus(r.id, "RESOLVED", e)}
+                                  className="px-2 py-1 rounded bg-soc-alt border border-soc-border hover:border-emerald-400 text-[11px]"
+                                >
+                                  Resolve
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                ) : tab === "alerts" ? (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-soc-alt text-slate-400 uppercase text-[11px] tracking-wider">
+                      <tr>
+                        <th className="px-3.5 py-2.5">ID</th>
+                        <th className="px-3.5 py-2.5">Time</th>
+                        <th className="px-3.5 py-2.5">Type</th>
+                        <th className="px-3.5 py-2.5">Severity</th>
+                        <th className="px-3.5 py-2.5">Source</th>
+                        <th className="px-3.5 py-2.5">Target</th>
+                        <th className="px-3.5 py-2.5">Domain / Score</th>
+                        <th className="px-3.5 py-2.5">Description</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-soc-border/70">
+                      {filteredRows.map(r => (
+                        <tr
+                          key={r.id}
+                          onClick={() => setDrawer({ type: "row", title: `Alert #${r.id}`, row: r })}
+                          className="hover:bg-blue-500/5 cursor-pointer transition"
+                        >
+                          <td className="px-3.5 py-2.5 font-mono">#{r.id}</td>
+                          <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap">{r.timestamp}</td>
+                          <td className="px-3.5 py-2.5 font-mono font-semibold">{r.alert_type}</td>
+                          <td className="px-3.5 py-2.5"><Badge text={r.severity} map={SEVERITY_STYLES} /></td>
+                          <td className="px-3.5 py-2.5 font-mono">{r.source_ip || "N/A"}</td>
+                          <td className="px-3.5 py-2.5 font-mono">{r.destination_ip || "N/A"}</td>
+                          <td className="px-3.5 py-2.5 font-mono">{r.domain ? `${r.domain} (${r.anomaly_score ?? "-"}/100)` : "-"}</td>
+                          <td className="px-3.5 py-2.5 text-slate-300">{r.description || ""}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : tab === "dns_queries" ? (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-soc-alt text-slate-400 uppercase text-[11px] tracking-wider">
+                      <tr>
+                        <th className="px-3.5 py-2.5">ID</th>
+                        <th className="px-3.5 py-2.5">Time</th>
+                        <th className="px-3.5 py-2.5">Source IP</th>
+                        <th className="px-3.5 py-2.5">DNS Server</th>
+                        <th className="px-3.5 py-2.5">Domain</th>
+                        <th className="px-3.5 py-2.5">Type</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-soc-border/70">
+                      {filteredRows.map(r => (
+                        <tr
+                          key={r.id}
+                          onClick={() => setDrawer({ type: "row", title: `DNS Query #${r.id}`, row: r })}
+                          className="hover:bg-blue-500/5 cursor-pointer transition"
+                        >
+                          <td className="px-3.5 py-2.5 font-mono">#{r.id}</td>
+                          <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap">{r.timestamp}</td>
+                          <td className="px-3.5 py-2.5 font-mono">{r.source_ip || "N/A"}</td>
+                          <td className="px-3.5 py-2.5 font-mono">{r.dns_server || "N/A"}</td>
+                          <td className="px-3.5 py-2.5 font-mono">{r.domain || ""}</td>
+                          <td className="px-3.5 py-2.5"><Badge text={r.query_type || ""} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-soc-alt text-slate-400 uppercase text-[11px] tracking-wider">
+                      <tr>
+                        <th className="px-3.5 py-2.5">ID</th>
+                        <th className="px-3.5 py-2.5">Time</th>
+                        <th className="px-3.5 py-2.5">Protocol</th>
+                        <th className="px-3.5 py-2.5">Source</th>
+                        <th className="px-3.5 py-2.5">Destination</th>
+                        <th className="px-3.5 py-2.5">Size</th>
+                        <th className="px-3.5 py-2.5">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-soc-border/70">
+                      {filteredRows.map(r => {
+                        const src = r.source_port ? `${r.source_ip || ""}:${r.source_port}` : (r.source_ip || "N/A");
+                        const dst = r.destination_port ? `${r.destination_ip || ""}:${r.destination_port}` : (r.destination_ip || "N/A");
+                        return (
+                          <tr
+                            key={r.id}
+                            onClick={() => setDrawer({ type: "row", title: `Packet #${r.id}`, row: r })}
+                            className="hover:bg-blue-500/5 cursor-pointer transition"
+                          >
+                            <td className="px-3.5 py-2.5 font-mono">#{r.id}</td>
+                            <td className="px-3.5 py-2.5 font-mono text-slate-400 whitespace-nowrap">{r.timestamp}</td>
+                            <td className="px-3.5 py-2.5"><Badge text={r.protocol || "OTHER"} /></td>
+                            <td className="px-3.5 py-2.5 font-mono">{src}</td>
+                            <td className="px-3.5 py-2.5 font-mono">{dst}</td>
+                            <td className="px-3.5 py-2.5 font-mono whitespace-nowrap">{r.packet_size ?? 0} B</td>
+                            <td className="px-3.5 py-2.5 text-slate-400">{r.details || ""}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </section>
+          </main>
+
+          <InvestigationDrawer
+            drawerState={drawer}
+            onClose={() => setDrawer(null)}
+            onStatusChange={updateStatus}
+            onFilterIp={setSearch}
+          />
+
+          {toast && (
+            <div className="fixed bottom-5 right-6 z-50 bg-soc-alt border border-blue-500/60 text-slate-100 px-4 py-2.5 rounded-lg text-xs font-medium shadow-xl">
+              {toast}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
